@@ -1,0 +1,290 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Bastion Host + RDS MySQL + Lambda Scheduler (ligar 7h / desligar 17h BRT)
+
+# ─────────────────────────────────────────────
+# PARAMETROS — altere antes do deploy
+# ─────────────────────────────────────────────
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: lab
+    Description: Prefixo usado em todos os recursos
+
+  YourIp:
+    Type: String
+    Description: "Seu IP publico em CIDR (ex: 203.0.113.10/32). Execute: curl -s ifconfig.me"
+
+  KeyPairName:
+    Type: String
+    Description: Nome do Key Pair EC2 existente na sua conta
+
+  DBName:
+    Type: String
+    Default: labdb
+
+  DBUsername:
+    Type: String
+    Default: admin
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: Senha do banco (minimo 8 caracteres)
+
+# ─────────────────────────────────────────────
+# RECURSOS
+# ─────────────────────────────────────────────
+Resources:
+
+  # ── VPC ────────────────────────────────────
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-vpc"
+
+  # ── SUBNETS ────────────────────────────────
+  SubnetPublic:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false  # Elastic IP sera associado via Console
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-subnet-public"
+
+  SubnetPrivate1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-subnet-private-1"
+
+  SubnetPrivate2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-subnet-private-2"
+
+  # ── INTERNET GATEWAY ───────────────────────
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-igw"
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # ── ROUTE TABLE PUBLICA ────────────────────
+  RouteTablePublic:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-rt-public"
+
+  RoutePublic:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref RouteTablePublic
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  RouteTableAssocPublic:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetPublic
+      RouteTableId: !Ref RouteTablePublic
+
+  # ── SECURITY GROUPS ────────────────────────
+  SGBastion:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: porteiro-sg
+      GroupDescription: SSH apenas do seu IP
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref YourIp
+          Description: SSH do seu IP
+      Tags:
+        - Key: Name
+          Value: porteiro-sg
+
+  SGRDS:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: rdslabs-sg
+      GroupDescription: MySQL apenas vindo do Bastion
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref SGBastion
+          Description: MySQL vindo do Bastion
+      Tags:
+        - Key: Name
+          Value: rdslabs-sg
+
+  # ── EC2 BASTION ────────────────────────────
+  BastionHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
+      InstanceType: t2.micro
+      SubnetId: !Ref SubnetPublic
+      SecurityGroupIds:
+        - !Ref SGBastion
+      KeyName: !Ref KeyPairName
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          dnf install -y mysql
+      Tags:
+        - Key: Name
+          Value: srv-porteiro
+
+  # ── RDS ────────────────────────────────────
+  RDSSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnets privadas para o RDS
+      SubnetIds:
+        - !Ref SubnetPrivate1
+        - !Ref SubnetPrivate2
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-rds-subnet-group"
+
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: srvlabrds
+      DBName: !Ref DBName
+      Engine: mysql
+      EngineVersion: "8.0"
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: "20"
+      StorageType: gp2
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      DBSubnetGroupName: !Ref RDSSubnetGroup
+      VPCSecurityGroups:
+        - !Ref SGRDS
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 0
+      DeletionProtection: false
+      Tags:
+        - Key: Name
+          Value: srvlabrds
+
+  # ── IAM ROLE LAMBDA ────────────────────────
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-lambda-bastion-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BastionSchedulerPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:StartInstances
+                  - ec2:StopInstances
+                  - ec2:DescribeInstances
+                Resource: "*"
+              - Effect: Allow
+                Action: logs:*
+                Resource: "*"
+
+  # ── LAMBDA ─────────────────────────────────
+  BastionScheduler:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-bastion-scheduler"
+      CodeUri: src/
+      Handler: app.lambda_handler
+      Runtime: python3.12
+      Timeout: 30
+      Role: !GetAtt LambdaRole.Arn
+      Environment:
+        Variables:
+          INSTANCE_ID: !Ref BastionHost
+      Events:
+        StartBastion:
+          Type: Schedule
+          Properties:
+            Name: !Sub "${ProjectName}-bastion-start"
+            Schedule: cron(0 10 * * ? *)   # 10h UTC = 7h BRT
+            Input: '{"action": "start"}'
+            Enabled: true
+        StopBastion:
+          Type: Schedule
+          Properties:
+            Name: !Sub "${ProjectName}-bastion-stop"
+            Schedule: cron(0 20 * * ? *)   # 20h UTC = 17h BRT
+            Input: '{"action": "stop"}'
+            Enabled: true
+
+# ─────────────────────────────────────────────
+# OUTPUTS
+# ─────────────────────────────────────────────
+Outputs:
+
+  BastionInstanceId:
+    Description: ID da instancia Bastion Host
+    Value: !Ref BastionHost
+
+  RDSEndpoint:
+    Description: Endpoint de conexao do RDS
+    Value: !GetAtt RDSInstance.Endpoint.Address
+
+  RDSPort:
+    Description: Porta do RDS
+    Value: !GetAtt RDSInstance.Endpoint.Port
+
+  SSHTunnelCommand:
+    Description: Comando SSH para o tunel (substitua o Elastic IP)
+    Value: !Sub
+      - "ssh -i sua-chave.pem -L 3306:${RDSHost}:3306 ec2-user@<SEU-ELASTIC-IP> -N"
+      - RDSHost: !GetAtt RDSInstance.Endpoint.Address
+
+  MySQLConnectCommand:
+    Description: Comando MySQL apos abrir o tunel
+    Value: !Sub "mysql -h 127.0.0.1 -P 3306 -u ${DBUsername} -p"
